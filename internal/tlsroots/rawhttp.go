@@ -4,10 +4,12 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,11 +26,21 @@ import (
 // header names alphabetically and canonicalizes casing, which the
 // Zen free-tier gate fingerprints.
 //
-// One connection per request, no pooling, no proxy: this exists
-// only for direct Zen egress. Requests for which Match returns
-// false delegate to Fallback (http.DefaultTransport when nil), so
-// relay egress and every other upstream keep the stock transport.
+// One connection per request, no pooling: this exists only for
+// direct Zen egress. Requests for which Match returns false delegate
+// to Fallback (http.DefaultTransport when nil), so relay egress and
+// every other upstream keep the stock transport.
+//
+// When Proxies is set, each matched request egresses through the
+// next proxy in the rotation (HTTP CONNECT tunnel, then the usual
+// uTLS handshake inside it); dial/CONNECT/handshake failures before
+// any bytes are written fall through to the next candidate. The
+// proxy that served the request is recorded on the response's
+// request context (ProxyUsed) so callers can park it after a 429.
 type OrderedTransport struct {
+	// Proxies returns egress proxy candidates in rotation order;
+	// nil/empty means direct egress.
+	Proxies func() []*url.URL
 	// Match selects requests handled raw; nil matches all.
 	Match func(*http.Request) bool
 	// Fallback handles non-matching requests; nil uses
@@ -69,6 +81,28 @@ func zenFingerprintFromContext(ctx context.Context) (int, bool) {
 		return v.variant, v.fresh
 	}
 	return 0, false
+}
+
+type proxyUsedCtxKey struct{}
+
+// ProxyUsed returns the egress proxy that served a response (recorded
+// by OrderedTransport on resp.Request's context), or nil for direct
+// egress. Callers park it after a rate-limit response on that IP.
+func ProxyUsed(req *http.Request) *url.URL {
+	if req == nil {
+		return nil
+	}
+	if u, ok := req.Context().Value(proxyUsedCtxKey{}).(*url.URL); ok {
+		return u
+	}
+	return nil
+}
+
+func withProxyUsed(ctx context.Context, u *url.URL) context.Context {
+	if u == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, proxyUsedCtxKey{}, u)
 }
 
 // zenHeaderOrder is the Bun fetch wire order/casing captured from
@@ -142,76 +176,119 @@ func (t *OrderedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if dial == nil {
 		dial = DialContext
 	}
-	conn, err := dial(ctx, "tcp", net.JoinHostPort(host, port))
-	if err != nil {
-		return nil, err
-	}
-	// ctx deadline bounds the whole exchange including body reads
-	// (http.Client.Timeout semantics); ctx cancellation without a
-	// deadline closes the connection from the watcher below.
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	} else {
-		// Bound dial->response-head so a stalled handshake/head
-		// errors visibly instead of hanging silently; cleared
-		// once the head is read so streaming bodies stay live.
-		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-	}
-	stopWatch := watchContext(ctx, conn)
+	var conn net.Conn
+	var stopWatch func()
 	fail := func(err error) (*http.Response, error) {
-		stopWatch()
-		_ = conn.Close()
+		if stopWatch != nil {
+			stopWatch()
+		}
+		if conn != nil {
+			_ = conn.Close()
+		}
 		return nil, err
 	}
 
+	// Establish the connection (through the next egress proxy when a
+	// pool is configured, direct otherwise). Failures before any
+	// request bytes are written — dial, CONNECT, TLS handshake — fall
+	// through to the next candidate; nothing was sent yet.
 	var tlsState *tls.ConnectionState
-	if scheme == "https" {
-		cfg := &tls.Config{}
-		if t.TLSConfig != nil {
-			cfg = t.TLSConfig.Clone()
+	var usedProxy *url.URL
+	candidates := []*url.URL{nil}
+	if t.Proxies != nil {
+		if ps := t.Proxies(); len(ps) > 0 {
+			candidates = ps
 		}
-		if cfg.ServerName == "" && net.ParseIP(host) == nil {
-			cfg.ServerName = host
+	}
+	target := net.JoinHostPort(host, port)
+	var lastErr error
+	established := false
+	for _, proxy := range candidates {
+		var c net.Conn
+		var err error
+		if proxy == nil {
+			c, err = dial(ctx, "tcp", target)
+		} else {
+			c, err = dialViaProxy(ctx, dial, proxy, target)
 		}
-		if cfg.RootCAs == nil {
-			cfg.RootCAs = RootCAs()
+		if err != nil {
+			lastErr = err
+			continue
 		}
-		cfg.NextProtos = []string{"http/1.1"}
-		variant, freshSession := zenFingerprintFromContext(ctx)
-		var sessionCache utls.ClientSessionCache = zenUTLSSessionCache
-		if freshSession {
-			sessionCache = nil
+		// ctx deadline bounds the whole exchange including body reads
+		// (http.Client.Timeout semantics); ctx cancellation without a
+		// deadline closes the connection from the watcher below.
+		if deadline, ok := ctx.Deadline(); ok {
+			_ = c.SetDeadline(deadline)
+		} else {
+			// Bound dial->response-head so a stalled handshake/head
+			// errors visibly instead of hanging silently; cleared
+			// once the head is read so streaming bodies stay live.
+			_ = c.SetDeadline(time.Now().Add(30 * time.Second))
 		}
-		uconn := utls.UClient(conn, &utls.Config{
-			ServerName:         cfg.ServerName,
-			RootCAs:            cfg.RootCAs,
-			InsecureSkipVerify: cfg.InsecureSkipVerify,
-			NextProtos:         []string{"http/1.1"},
-			MinVersion:         utls.VersionTLS12,
-			// Session cache lets TLS1.2 tickets resume; TLS1.3
-			// PSK resumption is skipped (no psk extension in the
-			// Bun first-connection hello we replicate).
-			ClientSessionCache:                 sessionCache,
-			PreferSkipResumptionOnNilExtension: true,
-		}, utls.HelloCustom)
-		if err := uconn.ApplyPreset(bunHelloSpec(cfg.ServerName, variant)); err != nil {
-			return fail(err)
+		stop := watchContext(ctx, c)
+		if scheme == "https" {
+			cfg := &tls.Config{}
+			if t.TLSConfig != nil {
+				cfg = t.TLSConfig.Clone()
+			}
+			if cfg.ServerName == "" && net.ParseIP(host) == nil {
+				cfg.ServerName = host
+			}
+			if cfg.RootCAs == nil {
+				cfg.RootCAs = RootCAs()
+			}
+			cfg.NextProtos = []string{"http/1.1"}
+			variant, freshSession := zenFingerprintFromContext(ctx)
+			var sessionCache utls.ClientSessionCache = zenUTLSSessionCache
+			if freshSession {
+				sessionCache = nil
+			}
+			uconn := utls.UClient(c, &utls.Config{
+				ServerName:         cfg.ServerName,
+				RootCAs:            cfg.RootCAs,
+				InsecureSkipVerify: cfg.InsecureSkipVerify,
+				NextProtos:         []string{"http/1.1"},
+				MinVersion:         utls.VersionTLS12,
+				// Session cache lets TLS1.2 tickets resume; TLS1.3
+				// PSK resumption is skipped (no psk extension in the
+				// Bun first-connection hello we replicate).
+				ClientSessionCache:                 sessionCache,
+				PreferSkipResumptionOnNilExtension: true,
+			}, utls.HelloCustom)
+			if err := uconn.ApplyPreset(bunHelloSpec(cfg.ServerName, variant)); err != nil {
+				stop()
+				_ = c.Close()
+				lastErr = err
+				continue
+			}
+			if err := uconn.HandshakeContext(ctx); err != nil {
+				stop()
+				_ = c.Close()
+				lastErr = err
+				continue
+			}
+			us := uconn.ConnectionState()
+			tlsState = &tls.ConnectionState{
+				Version:            us.Version,
+				HandshakeComplete:  us.HandshakeComplete,
+				DidResume:          us.DidResume,
+				CipherSuite:        us.CipherSuite,
+				NegotiatedProtocol: us.NegotiatedProtocol,
+				ServerName:         us.ServerName,
+				PeerCertificates:   us.PeerCertificates,
+				VerifiedChains:     us.VerifiedChains,
+			}
+			c = uconn
 		}
-		if err := uconn.HandshakeContext(ctx); err != nil {
-			return fail(err)
-		}
-		us := uconn.ConnectionState()
-		tlsState = &tls.ConnectionState{
-			Version:            us.Version,
-			HandshakeComplete:  us.HandshakeComplete,
-			DidResume:          us.DidResume,
-			CipherSuite:        us.CipherSuite,
-			NegotiatedProtocol: us.NegotiatedProtocol,
-			ServerName:         us.ServerName,
-			PeerCertificates:   us.PeerCertificates,
-			VerifiedChains:     us.VerifiedChains,
-		}
-		conn = uconn
+		conn = c
+		stopWatch = stop
+		usedProxy = proxy
+		established = true
+		break
+	}
+	if !established {
+		return nil, lastErr
 	}
 
 	if err := writeOrderedRequest(conn, req, contentLength, buffered); err != nil {
@@ -220,6 +297,7 @@ func (t *OrderedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 	br := bufio.NewReader(conn)
 	var res *http.Response
+	var err error
 	for {
 		res, err = http.ReadResponse(br, req)
 		if err != nil {
@@ -236,7 +314,7 @@ func (t *OrderedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	if _, ok := ctx.Deadline(); !ok {
 		_ = conn.SetDeadline(time.Time{})
 	}
-	res.Request = req
+	res.Request = req.WithContext(withProxyUsed(req.Context(), usedProxy))
 	res.TLS = tlsState
 	// ReadResponse transparently handles chunked and
 	// content-length bodies and leaves gzip to the relay layer.
@@ -246,6 +324,69 @@ func (t *OrderedTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	res.Body = &rawBody{Reader: res.Body, conn: conn, stop: stopWatch}
 	return res, nil
 }
+
+// dialViaProxy dials the proxy and tunnels to target with HTTP
+// CONNECT (TLS-wrapping the proxy leg for https:// proxies). Any
+// bytes the proxy sent past the CONNECT response head are replayed
+// ahead of the tunnel stream.
+func dialViaProxy(ctx context.Context, dial func(ctx context.Context, network, addr string) (net.Conn, error), proxy *url.URL, target string) (net.Conn, error) {
+	pport := proxy.Port()
+	if pport == "" {
+		if proxy.Scheme == "https" {
+			pport = "443"
+		} else {
+			pport = "8080"
+		}
+	}
+	conn, err := dial(ctx, "tcp", net.JoinHostPort(proxy.Hostname(), pport))
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (net.Conn, error) {
+		_ = conn.Close()
+		return nil, err
+	}
+	if proxy.Scheme == "https" {
+		tconn := tls.Client(conn, &tls.Config{ServerName: proxy.Hostname(), RootCAs: RootCAs()})
+		if err := tconn.HandshakeContext(ctx); err != nil {
+			return fail(err)
+		}
+		conn = tconn
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
+	if proxy.User != nil {
+		pw, _ := proxy.User.Password()
+		cred := base64.StdEncoding.EncodeToString([]byte(proxy.User.Username() + ":" + pw))
+		fmt.Fprintf(&b, "Proxy-Authorization: Basic %s\r\n", cred)
+	}
+	b.WriteString("\r\n")
+	if _, err := io.WriteString(conn, b.String()); err != nil {
+		return fail(err)
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
+	if err != nil {
+		return fail(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fail(fmt.Errorf("tlsroots: proxy CONNECT %s: %s", proxy.Host, resp.Status))
+	}
+	if br.Buffered() == 0 {
+		return conn, nil
+	}
+	return &replayConn{Conn: conn, r: br}, nil
+}
+
+// replayConn replays bytes already buffered off the tunnel before
+// reading more from the underlying connection.
+type replayConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *replayConn) Read(p []byte) (int, error) { return c.r.Read(p) }
 
 // watchContext closes conn when ctx is cancelled. The returned
 // stop func ends the watcher; call it exactly once when the

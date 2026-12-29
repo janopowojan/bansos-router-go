@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -28,6 +29,7 @@ import (
 	"github.com/jamesandrs/bansos-router-go/internal/catalog"
 	"github.com/jamesandrs/bansos-router-go/internal/cli"
 	"github.com/jamesandrs/bansos-router-go/internal/config"
+	"github.com/jamesandrs/bansos-router-go/internal/egress"
 	"github.com/jamesandrs/bansos-router-go/internal/jsonv"
 	"github.com/jamesandrs/bansos-router-go/internal/logger"
 	"github.com/jamesandrs/bansos-router-go/internal/ratelimit"
@@ -91,9 +93,13 @@ type Server struct {
 	// Its transport delegates non-opencode.ai hosts (relay egress)
 	// to http.DefaultTransport unchanged.
 	zenClient *http.Client
-	version   string
-	unsafe    bool
-	startedAt time.Time
+	// egress is the Zen egress proxy pool (nil = direct, unchanged).
+	egress *egress.Pool
+	// warpRotate runs the configured egressWarpRotateCmd; injectable in tests.
+	warpRotate func(ctx context.Context, cmd string) error
+	version    string
+	unsafe     bool
+	startedAt  time.Time
 
 	ups      []upstreams.Upstream
 	injected bool // upstreams came from Options, don't rebuild on save
@@ -126,18 +132,32 @@ func New(opts Options) *Server {
 	}
 	client := opts.Client
 	var zenClient *http.Client
+	var pool *egress.Pool
+	if len(cfg.EgressProxies) > 0 {
+		var errs []error
+		pool, errs = egress.New(cfg.EgressProxies)
+		for _, err := range errs {
+			if opts.Logger != nil {
+				opts.Logger.Warn(err.Error(), nil)
+			}
+		}
+	}
 	if client == nil {
 		client = http.DefaultClient
-		zenClient = &http.Client{Transport: &tlsroots.OrderedTransport{
+		transport := &tlsroots.OrderedTransport{
 			Match: func(req *http.Request) bool {
 				return req.URL != nil && strings.EqualFold(req.URL.Hostname(), "opencode.ai")
 			},
-		}}
+		}
+		if pool != nil {
+			transport.Proxies = pool.Candidates
+		}
+		zenClient = &http.Client{Transport: transport}
 	}
 	s := &Server{
 		cfg: cfg, configFile: file, log: opts.Logger, client: client,
-		zenClient: zenClient,
-		version:   opts.Version, unsafe: opts.UnsafeAllowNonLoopback,
+		zenClient: zenClient, egress: pool, warpRotate: runWarpRotateCmd,
+		version: opts.Version, unsafe: opts.UnsafeAllowNonLoopback,
 		startedAt: time.Now(),
 	}
 	s.requestedPort = opts.RequestedPort
@@ -215,6 +235,45 @@ func (s *Server) RefreshCatalog(ctx context.Context) { s.Catalog().Refresh(ctx) 
 func (s *Server) logInfo(msg string, fields map[string]any)  { s.log.Info(msg, fields) }
 func (s *Server) logWarn(msg string, fields map[string]any)  { s.log.Warn(msg, fields) }
 func (s *Server) logError(msg string, fields map[string]any) { s.log.Error(msg, fields) }
+
+// runWarpRotateCmd executes the configured egress rotation command
+// (e.g. cycling a Cloudflare WARP exit IP). Fail-open: the retry
+// proceeds direct/with the next proxy regardless of the outcome.
+func runWarpRotateCmd(ctx context.Context, cmd string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, "sh", "-c", cmd)
+	out, err := c.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("egress rotate command: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// rotateEgressAfter429 reacts to a Zen free-tier 429 (limit hit on the
+// current egress IP): park the proxy that served it so the retry
+// lands on a fresh IP, and when the pool cannot offer another one,
+// run the configured WARP rotate command once per client request.
+func (s *Server) rotateEgressAfter429(ctx context.Context, res *http.Response, warpDone *bool) {
+	if s.egress != nil {
+		if used := tlsroots.ProxyUsed(res.Request); used != nil {
+			s.egress.ReportFailure(used)
+			s.logWarn("zen 429 via egress proxy, parking it", map[string]any{"proxy": used.Host})
+		}
+		if s.egress.Len() > 1 {
+			return
+		}
+	}
+	cmd := strings.TrimSpace(s.cfg.EgressWarpRotateCmd)
+	if cmd == "" || warpDone == nil || *warpDone || s.warpRotate == nil {
+		return
+	}
+	*warpDone = true
+	s.logWarn("zen 429, running egress rotate command", map[string]any{"cmd": cmd})
+	if err := s.warpRotate(ctx, cmd); err != nil {
+		s.logWarn("egress rotate command failed", map[string]any{"error": err.Error()})
+	}
+}
 
 func (s *Server) bodyCap() int64 {
 	cfg := s.Config()

@@ -62,6 +62,14 @@ type Config struct {
 	Retry             Retry           `json:"retry"`
 	Combos            []Combo         `json:"combos"`
 	Plugins           Plugins         `json:"plugins"`
+	// EgressProxies is the outbound proxy pool for direct Zen requests
+	// (opencode-ip-rotator style IP rotation: Zen's free tier is limited
+	// per public IP). Empty = direct egress, unchanged behavior.
+	EgressProxies []string `json:"egressProxies,omitempty"`
+	// EgressWarpRotateCmd, when set, runs (sh -c) after a Zen 429 when no
+	// other proxy is available — e.g. "warp-cli disconnect; warp-cli connect"
+	// to cycle a Cloudflare WARP exit IP (desktop only).
+	EgressWarpRotateCmd string `json:"egressWarpRotateCmd,omitempty"`
 
 	// Raw holds the unparsed config object so unknown fields survive a
 	// load/save round-trip. Not serialized directly.
@@ -109,6 +117,8 @@ type rawConfig struct {
 	Retry             json.RawMessage `json:"retry"`
 	Combos            json.RawMessage `json:"combos"`
 	Plugins           json.RawMessage `json:"plugins"`
+	EgressProxies     []any           `json:"egressProxies"`
+	EgressWarpRotate  any             `json:"egressWarpRotateCmd"`
 }
 
 // Load reads and normalizes the config file. A missing file yields
@@ -152,6 +162,22 @@ func Load(file string) (cfg Config, invalid bool) {
 	cfg.Retry = NormalizeRetry(raw.Retry)
 	cfg.Combos = NormalizeCombos(raw.Combos)
 	cfg.Plugins = NormalizePlugins(raw.Plugins)
+	if raw.EgressProxies != nil {
+		cfg.EgressProxies = cleanStrings(raw.EgressProxies)
+	}
+	if s, ok := raw.EgressWarpRotate.(string); ok {
+		cfg.EgressWarpRotateCmd = strings.TrimSpace(s)
+	}
+	// Env override (comma-separated) wins over the file, like the
+	// rotator's PROXY_LIST env.
+	if v := strings.TrimSpace(os.Getenv("BANSOS_EGRESS_PROXIES")); v != "" {
+		parts := strings.Split(v, ",")
+		anyParts := make([]any, len(parts))
+		for i, p := range parts {
+			anyParts[i] = p
+		}
+		cfg.EgressProxies = cleanStrings(anyParts)
+	}
 	return cfg, false
 }
 

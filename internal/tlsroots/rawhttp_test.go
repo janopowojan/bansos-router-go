@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"testing"
@@ -331,5 +332,110 @@ func TestBunHelloSpecVariants(t *testing.T) {
 	check(5, 13, false, true)
 	if got := bunHelloSpec("", 2); len(got.Extensions) != 11 {
 		t.Fatalf("v2 no-SNI extensions = %d, want 11", len(got.Extensions))
+	}
+}
+
+// connectProxyServer is a minimal CONNECT proxy: accepts the tunnel
+// request, dials the target, replies 200 and pipes both ways.
+func connectProxyServer(t *testing.T) (addr string, connects chan string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	connects = make(chan string, 4)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		br := bufio.NewReader(conn)
+		line, err := br.ReadString('\n')
+		if err != nil {
+			return
+		}
+		// Drain CONNECT headers.
+		for {
+			h, err := br.ReadString('\n')
+			if err != nil || h == "\r\n" {
+				break
+			}
+			if strings.HasPrefix(strings.ToLower(h), "proxy-authorization:") {
+				connects <- "auth:" + strings.TrimSpace(h[len("proxy-authorization:"):])
+			}
+		}
+		parts := strings.Fields(line)
+		if len(parts) < 2 {
+			return
+		}
+		target := parts[1]
+		connects <- target
+		upstream, err := net.Dial("tcp", target)
+		if err != nil {
+			_, _ = io.WriteString(conn, "HTTP/1.1 502 Bad Gateway\r\n\r\n")
+			return
+		}
+		defer func() { _ = upstream.Close() }()
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		done := make(chan struct{}, 2)
+		go func() { _, _ = io.Copy(upstream, br); done <- struct{}{} }()
+		go func() { _, _ = io.Copy(conn, upstream); done <- struct{}{} }()
+		<-done
+	}()
+	return ln.Addr().String(), connects
+}
+
+func TestOrderedTransportViaProxyConnectWithFallthrough(t *testing.T) {
+	addr, captured, pool := rawTLSServer(t, func(conn net.Conn) {
+		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\nok")
+	})
+	proxyAddr, connects := connectProxyServer(t)
+
+	dead := &url.URL{Scheme: "http", Host: "127.0.0.1:1"}
+	good := &url.URL{Scheme: "http", Host: proxyAddr, User: url.UserPassword("u", "p")}
+	transport := &OrderedTransport{
+		TLSConfig: &tls.Config{RootCAs: pool, ServerName: "localhost"},
+		Proxies:   func() []*url.URL { return []*url.URL{dead, good} },
+	}
+	client := &http.Client{Transport: transport}
+	req, err := http.NewRequest(http.MethodPost, "https://"+addr+"/v1/chat", strings.NewReader(`{"x":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("request via proxy: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "ok" {
+		t.Fatalf("body = %q, want ok", body)
+	}
+	if got := ProxyUsed(resp.Request); got == nil || got.Host != proxyAddr {
+		t.Fatalf("ProxyUsed = %v, want good proxy %s", got, proxyAddr)
+	}
+	select {
+	case got := <-captured:
+		if !strings.Contains(got, `"x":1`) {
+			t.Fatalf("upstream saw %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream never received the tunneled request")
+	}
+	// CONNECT target + Proxy-Authorization were sent to the good proxy.
+	seen := map[string]bool{}
+	timeout := time.After(2 * time.Second)
+	for len(seen) < 2 {
+		select {
+		case s := <-connects:
+			seen[s] = true
+		case <-timeout:
+			t.Fatalf("proxy saw %v, want CONNECT target + auth", seen)
+		}
+	}
+	if !seen["auth:Basic dTpw"] {
+		t.Fatalf("proxy authorization not forwarded: %v", seen)
 	}
 }

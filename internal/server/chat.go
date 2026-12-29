@@ -964,6 +964,7 @@ func (s *Server) forward(r *http.Request, requested string, body map[string]any)
 	zenRotations := 0
 	zenVariant := 0
 	zenFresh := false
+	warpRotated := false
 	zenFreeAuth := func(h http.Header) bool {
 		v := h["authorization"]
 		return len(v) == 1 && v[0] == "Bearer public"
@@ -1107,6 +1108,7 @@ func (s *Server) forward(r *http.Request, requested string, body map[string]any)
 					headers, zenVariant = upstreams.RotateZenFingerprint(headers)
 					zenFresh = true
 					zenRotations++
+					s.rotateEgressAfter429(ctx, upRes, &warpRotated)
 					// Reshape only on the final rotation: earlier verdicts
 					// are about the session budget, and stripping caller
 					// tools there loses the turn for nothing.
@@ -1187,6 +1189,7 @@ func (s *Server) forward(r *http.Request, requested string, body map[string]any)
 				headers, zenVariant = upstreams.RotateZenFingerprint(headers)
 				zenFresh = true
 				zenRotations++
+				s.rotateEgressAfter429(ctx, upRes, &warpRotated)
 				payload := transformed
 				if zenRotations >= 3 {
 					if shaped := currentUp.RetryShape(transformed, current); shaped != nil {

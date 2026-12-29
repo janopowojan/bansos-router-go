@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Zen egress proxy rotation (opencode-ip-rotator style): `egressProxies`
+  config (or `BANSOS_EGRESS_PROXIES` env) routes direct Zen requests
+  round-robin through an HTTP(S) CONNECT proxy pool over the raw ordered
+  transport; a proxy that answers 429 is parked for a minute so retries
+  land on a fresh egress IP (Zen's free tier is per-IP limited).
+  `egressWarpRotateCmd` additionally runs a shell command (e.g.
+  `warp-cli disconnect; warp-cli connect`) once per request when no
+  other proxy is available. Empty config = direct egress, unchanged.
+
 ## v0.1.5 — 2026-12-29
 
 ### Fixed

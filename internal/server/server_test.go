@@ -637,3 +637,71 @@ func TestNonZen429RetryKeepsFingerprint(t *testing.T) {
 		t.Fatalf("non-zen fingerprint changed across retry: sessions=%v uas=%v traces=%v", sessions, uas, traces)
 	}
 }
+
+func TestZen429RunsEgressWarpRotateOnce(t *testing.T) {
+	isolateZenRotationEnv(t)
+	newSrv := func(t *testing.T, cfg config.Config) (*Server, *atomic.Int32) {
+		fake := &zenPersistFakeUpstream{fakeUpstream: fakeUpstream{id: "zen",
+			models: []upstreams.ModelDef{model("m-zen", "zen", 100_000, 4096)}}}
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(429)
+				_, _ = w.Write([]byte(`{"error":{"message":"FreeUsageLimitError"}}`))
+				return
+			}
+			chatOK("after-rotate")(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		fake.chatURL = srv.URL
+		s, _ := newTestServer(t, cfg, []upstreams.Upstream{fake}, nil)
+		rotations := &atomic.Int32{}
+		s.warpRotate = func(ctx context.Context, cmd string) error {
+			rotations.Add(1)
+			if cmd != "warp-cli disconnect; warp-cli connect" {
+				t.Errorf("warp cmd = %q", cmd)
+			}
+			return nil
+		}
+		return s, rotations
+	}
+
+	t.Run("no pool runs the command once", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.EgressWarpRotateCmd = "warp-cli disconnect; warp-cli connect"
+		cleanEnv(t)
+		s, rotations := newSrv(t, cfg)
+		code, _, raw := do(t, s, "POST", "/v1/chat/completions",
+			`{"model":"m-zen","messages":[{"role":"user","content":"hi"}]}`, nil)
+		if code != 200 || !strings.Contains(raw, "after-rotate") {
+			t.Fatalf("after rotate: %d %s", code, raw)
+		}
+		if rotations.Load() != 1 {
+			t.Fatalf("warp rotations = %d, want 1", rotations.Load())
+		}
+	})
+
+	t.Run("pool with another proxy skips the command", func(t *testing.T) {
+		cfg := config.Default()
+		cfg.EgressWarpRotateCmd = "warp-cli disconnect; warp-cli connect"
+		cfg.EgressProxies = []string{"http://127.0.0.1:18080", "http://127.0.0.1:18081"}
+		cleanEnv(t)
+		s, rotations := newSrv(t, cfg)
+		if s.egress == nil || s.egress.Len() != 2 {
+			t.Fatalf("egress pool = %v, want 2 proxies", s.egress)
+		}
+		code, _, raw := do(t, s, "POST", "/v1/chat/completions",
+			`{"model":"m-zen","messages":[{"role":"user","content":"hi"}]}`, nil)
+		if code != 200 || !strings.Contains(raw, "after-rotate") {
+			t.Fatalf("after rotate: %d %s", code, raw)
+		}
+		if rotations.Load() != 0 {
+			t.Fatalf("warp rotations = %d, want 0 (pool rotation suffices)", rotations.Load())
+		}
+	})
+}
+
+func cleanEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("BANSOS_EGRESS_PROXIES", "")
+}
