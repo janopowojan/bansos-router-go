@@ -23,7 +23,7 @@ cat > "$stage/control/control" <<CONTROL
 Package: bansos-go
 Version: $version
 Architecture: aarch64
-Maintainer: jamesandrs
+Maintainer: janopowojan
 Section: net
 Priority: optional
 Installed-Size: $size_kb
@@ -51,9 +51,9 @@ pkgname = bansos-go
 pkgbase = bansos-go
 pkgver = $version-1
 pkgdesc = bansos-router-go daemon (bansos-go): free keyless coding models, local endpoint
-url = https://github.com/jamesandrs/bansos-router-go
+url = https://github.com/janopowojan/bansos-router-go
 builddate = $builddate
-packager = jamesandrs
+packager = janopowojan
 size = $((size_kb * 1024))
 arch = aarch64
 license = GPL-3.0-only
@@ -64,7 +64,7 @@ pkgname = bansos-go
 pkgbase = bansos-go
 pkgver = $version-1
 pkgarch = aarch64
-packager = jamesandrs
+packager = janopowojan
 builddate = $builddate
 BUILDINFO
 # .MTREE: mtree format with md5/sha256 of payload files

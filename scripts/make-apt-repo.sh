@@ -4,7 +4,7 @@ set -euo pipefail
 # FLAT apt index (Packages, Packages.gz, Release) for the .deb in
 # <dist-dir>, shipped as GitHub Release assets (omp-termux pattern):
 #   deb [trusted=yes arch=aarch64] \
-#     https://github.com/jamesandrs/bansos-router-go/releases/latest/download/ ./
+#     https://github.com/janopowojan/bansos-router-go/releases/latest/download/ ./
 # Unsigned; integrity via HTTPS + MD5/SHA256 in Packages (apt verifies).
 dist_dir="${1:-}"; out_dir="${2:-$dist_dir}"
 [[ -d "$dist_dir" ]] || { echo "usage: $0 <dist-dir> [output-dir]" >&2; exit 1; }

@@ -40,27 +40,27 @@ and Termux (Android arm64). Current release:
 <strong>v${version}</strong>.</p>
 <h2>Install</h2>
 <h3>Installation script (recommended)</h3>
-<pre>curl -fsSL https://jamesandrs.github.io/bansos-router-go/install.sh | sh</pre>
+<pre>curl -fsSL https://janopowojan.github.io/bansos-router-go/install.sh | sh</pre>
 <p>Auto-detects desktop vs Termux. On Termux it registers the
 bansos-router-go repository (flat apt/pacman repo served from GitHub
 Releases).</p>
 <h3>omp plugin (<a href="https://github.com/can1357/oh-my-pi">oh-my-pi</a>)</h3>
-<pre>omp plugin marketplace add jamesandrs/bansos-router-go
+<pre>omp plugin marketplace add janopowojan/bansos-router-go
 omp plugin install pi-bansos-router@bansos</pre>
 <h3>Manual repository registration — apt (Termux)</h3>
 <p><code>\$PREFIX/etc/apt/sources.list.d/bansos-router-go.list</code>:</p>
-<pre>deb [trusted=yes arch=aarch64] https://github.com/jamesandrs/bansos-router-go/releases/latest/download/ ./</pre>
+<pre>deb [trusted=yes arch=aarch64] https://github.com/janopowojan/bansos-router-go/releases/latest/download/ ./</pre>
 <h3>Manual repository registration — termux-pacman</h3>
 <p>Append to <code>\$PREFIX/etc/pacman.conf</code>:</p>
 <pre>[bansos-router-go]
 SigLevel = Optional TrustAll
-Server = https://github.com/jamesandrs/bansos-router-go/releases/latest/download</pre>
+Server = https://github.com/janopowojan/bansos-router-go/releases/latest/download</pre>
 <h3>Upgrade — apt (Termux)</h3>
 <pre>apt upgrade bansos-go</pre>
 <h3>Upgrade — termux-pacman</h3>
 <pre>pacman -Syu bansos-go</pre>
 <p>Source and releases:
-<a href="https://github.com/jamesandrs/bansos-router-go">github.com/jamesandrs/bansos-router-go</a>.</p>
+<a href="https://github.com/janopowojan/bansos-router-go">github.com/janopowojan/bansos-router-go</a>.</p>
 </body>
 </html>
 EOF

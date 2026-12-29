@@ -42,7 +42,7 @@ checksum:
   algorithm: sha256
 release:
   github:
-    owner: jamesandrs
+    owner: janopowojan
     name: bansos-router-go
   # Re-running the release workflow for the same tag replaces the
   # release instead of failing; Termux assets are re-uploaded after.
@@ -58,13 +58,13 @@ release:
     apt/pacman repo):
 
     ```sh
-    curl -fsSL https://jamesandrs.github.io/bansos-router-go/install.sh | sh
+    curl -fsSL https://janopowojan.github.io/bansos-router-go/install.sh | sh
     ```
 
     ### omp plugin ([oh-my-pi](https://github.com/can1357/oh-my-pi))
 
     ```sh
-    omp plugin marketplace add jamesandrs/bansos-router-go
+    omp plugin marketplace add janopowojan/bansos-router-go
     omp plugin install pi-bansos-router@bansos
     ```
 

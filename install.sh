@@ -1,7 +1,7 @@
 #!/bin/sh
 # install.sh — install bansos-go (bansos-router-go).
 #
-#   curl -fsSL https://jamesandrs.github.io/bansos-router-go/install.sh | sh
+#   curl -fsSL https://janopowojan.github.io/bansos-router-go/install.sh | sh
 #
 # Desktop (linux/darwin, amd64/arm64): downloads the release tarball,
 # verifies SHA-256 against checksums.txt, installs to ~/.local/bin
@@ -24,7 +24,7 @@
 #      BANSOS_GO_INSTALL_DIR=<dir> desktop install dir
 set -eu
 
-REPO="jamesandrs/bansos-router-go"
+REPO="janopowojan/bansos-router-go"
 SITE="${BANSOS_GO_REPO:-https://github.com/$REPO/releases/latest/download}"
 MODE="auto"
 case "${1:-}" in

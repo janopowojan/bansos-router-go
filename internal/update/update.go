@@ -585,7 +585,7 @@ func CheckUpdate(pkgName *string, currentVersion jsonv.Value) (jsonv.Value, erro
 	stale := !truthy(latestVersion) || !truthy(entry) ||
 		now-jsNumber(getProp(entry, "checkedAt")) > cacheTTLms
 	if stale {
-		if ok, data, ferr := fetchJSON("https://api.github.com/repos/jamesandrs/"+pkg+"/releases/latest", 3000*time.Millisecond); ferr == nil && ok {
+		if ok, data, ferr := fetchJSON("https://api.github.com/repos/janopowojan/"+pkg+"/releases/latest", 3000*time.Millisecond); ferr == nil && ok {
 			if !data.IsNull() && !data.IsUndefined() {
 				if v := getProp(data, "tag_name"); truthy(v) {
 					if tag, ok := v.AsString(); ok {
@@ -726,6 +726,6 @@ func UpdateNotice(info jsonv.Value) (*string, error) {
 		return nil, nil
 	}
 	notice := "Update available: " + jsString(getProp(info, "current")) + " -> " +
-		jsString(getProp(info, "latest")) + " (run: curl -fsSL https://raw.githubusercontent.com/jamesandrs/bansos-router-go/main/install.sh | sh, then bansos-go restart)"
+		jsString(getProp(info, "latest")) + " (run: curl -fsSL https://raw.githubusercontent.com/janopowojan/bansos-router-go/main/install.sh | sh, then bansos-go restart)"
 	return &notice, nil
 }
